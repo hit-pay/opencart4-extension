@@ -52,62 +52,122 @@ class Hitpay extends \Opencart\System\Engine\Controller {
 	}
 
 	public function webhook() {
-            
-            if ($this->config->get('payment_hitpay_logging')) {
-                $logger = new \Opencart\System\Library\Log('hitpay.log');
-                $logger->write('webhook post');
-                $logger->write($this->request->post);
+
+            $this->logWebhook('webhook post');
+            $this->logWebhook($this->request->post);
+
+            $payload = $this->request->post;
+
+            if (!$this->isSignedByHitPay($payload)) {
+                $this->logWebhook('webhook skipped: invalid signature');
+                return;
             }
-            
+
+            // HitPay also sends this webhook when a charge fails. Only a completed payment marks the order as paid.
+            $isPaymentCompleted = isset($payload['status']) && $payload['status'] === 'completed';
+
+            if (!$isPaymentCompleted) {
+                $this->logWebhook('webhook skipped: payment is not completed');
+                return;
+            }
+
+            $order_id = isset($payload['reference_number']) ? (int)$payload['reference_number'] : 0;
+
+            if ($order_id <= 0) {
+                $this->logWebhook('webhook skipped: order not found');
+                return;
+            }
+
             $this->load->model('checkout/order');
+            $order_info = $this->model_checkout_order->getOrder($order_id);
+
+            if (!$order_info) {
+                $this->logWebhook('webhook skipped: order not found');
+                return;
+            }
+
+            if (!$this->isPaymentForOrder($payload, $order_info)) {
+                $this->logWebhook('webhook skipped: amount or currency does not match the order');
+                // The customer paid but the order stays unpaid, so record it even when HitPay logging is off.
+                $this->log->write('HitPay: payment for order ' . $order_id . ' was not applied because its amount or currency does not match the order.');
+                return;
+            }
+
             $this->load->model('extension/hitpay/payment/hitpay');
-            
-            $order_id = (int)$this->request->post['reference_number'];
-            if ($order_id > 0) {
-                $metaData = $this->model_extension_hitpay_payment_hitpay->getPaymentData($order_id);
-                if (!empty($metaData)) {
-                    $metaData = json_decode($metaData, true);
-                    if (isset($metaData['is_webhook_triggered']) && ($metaData['is_webhook_triggered'] == 1)) {
-                        exit;
-                    }
-                }
+
+            $savedResponse = $this->model_extension_hitpay_payment_hitpay->getPaymentData($order_id);
+            $savedPayment = $savedResponse ? json_decode($savedResponse, true) : [];
+
+            // Earlier versions also saved failed webhooks, so a saved row alone does not mean the order is paid.
+            $isOrderAlreadyPaid = isset($savedPayment['status']) && $savedPayment['status'] === 'completed';
+
+            if ($isOrderAlreadyPaid) {
+                $this->logWebhook('webhook skipped: order is already paid');
+                return;
             }
 
-            $request = [];
-            foreach ($this->request->post as $key=>$value) {
-                if ($key != 'hmac'){
-                    $request[$key] = $value;
-                }
-            }
+            $comment = 'HitPay payment is successful. Transaction ID: ' . $payload['payment_id'];
 
-            if ($this->config->get('payment_hitpay_mode') == 'live') {
-                $hitPayClient = new \HitPay\Client($this->config->get('payment_hitpay_api_key'), true);
+            $this->model_checkout_order->addHistory($order_id, (int)$this->config->get('payment_hitpay_order_status_id'), $comment, true);
+
+            $payload['is_webhook_triggered'] = 1;
+            $paymentResponse = json_encode($payload);
+
+            if ($savedResponse) {
+                $this->model_extension_hitpay_payment_hitpay->replacePaymentData($order_id, $paymentResponse);
             } else {
-                $hitPayClient = new \HitPay\Client($this->config->get('payment_hitpay_api_key'), false);
+                $this->model_extension_hitpay_payment_hitpay->addPaymentData($order_id, $paymentResponse);
+            }
+	}
+
+	private function isSignedByHitPay($payload) {
+            $salt = $this->config->get('payment_hitpay_signature');
+
+            if (!is_string($salt) || $salt === '') {
+                return false;
             }
 
-            $hmac = $hitPayClient::generateSignatureArray($this->config->get('payment_hitpay_signature'), (array)$request);
+            if (!isset($payload['hmac']) || !is_string($payload['hmac'])) {
+                return false;
+            }
 
-            if ($hmac == $this->request->post['hmac']) {
-                if ($order_id > 0) {
-                    $metaData = $this->model_extension_hitpay_payment_hitpay->getPaymentData($order_id);
-                    if (empty($metaData) || !$metaData) {
-                        $paymentData = $this->request->post;
-                        $paymentData = json_encode($paymentData);
-                        $this->model_extension_hitpay_payment_hitpay->addPaymentData($order_id, $paymentData);
-                    }
+            $signedFields = [];
+
+            foreach ($payload as $key => $value) {
+                if (!is_string($value)) {
+                    return false;
                 }
-                
-                $payment_id = $this->request->post['payment_id'];
-                
-                $comment = 'HitPay payment is successful. Transaction ID: '. $payment_id;
-                
-                $order_status_id = (int)$this->config->get('payment_hitpay_order_status_id');
-                
-                $this->model_checkout_order->addHistory($order_id, $order_status_id, $comment, true);
-                
-                $this->model_extension_hitpay_payment_hitpay->updatePaymentData($order_id, 'is_webhook_triggered', 1);
+
+                if ($key !== 'hmac') {
+                    $signedFields[$key] = $value;
+                }
             }
+
+            $expectedHmac = \HitPay\Client::generateSignatureArray($salt, $signedFields);
+
+            return hash_equals($expectedHmac, $payload['hmac']);
+	}
+
+	private function isPaymentForOrder($payload, $order_info) {
+            if (!isset($payload['amount']) || !isset($payload['currency'])) {
+                return false;
+            }
+
+            $orderAmount = $this->currency->format($order_info['total'], $order_info['currency_code'], $order_info['currency_value'], false);
+
+            $isSameCurrency = strtoupper($payload['currency']) === strtoupper($order_info['currency_code']);
+            $isSameAmount = number_format((float)$payload['amount'], 2, '.', '') === number_format((float)$orderAmount, 2, '.', '');
+
+            return $isSameCurrency && $isSameAmount;
+	}
+
+	private function logWebhook($message) {
+            if (!$this->config->get('payment_hitpay_logging')) {
+                return;
+            }
+
+            $logger = new \Opencart\System\Library\Log('hitpay.log');
+            $logger->write($message);
 	}
 
 	public function send() {

@@ -81,6 +81,10 @@
 
 ## Changelog
 
+= 1.2.1 =
+* Fixed. Orders were marked as paid when HitPay sent a webhook for a failed payment.
+* The webhook now checks the signature with a timing-safe comparison, rejects it when no salt is set, and pays the order only when the amount and currency match the order.
+
 = 1.2.0 =
 * Aug 14, 2024
 * Upgraded to support 4.0.2.0, 4.0.2.1, 4.0.2.2, and 4.0.2.3
