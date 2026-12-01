@@ -140,6 +140,11 @@ class Hitpay extends \Opencart\System\Engine\Model {
             $this->db->query("INSERT INTO `" . DB_PREFIX . "hitpay_order` SET `order_id` = '" . (int)$order_id . "',  `response` = '" . $this->db->escape($response) . "'");
         }
 
+        public function replacePaymentData($order_id, $response)
+        {
+            $this->db->query("UPDATE " . DB_PREFIX . "hitpay_order SET response = '" . $this->db->escape($response) . "' WHERE order_id = '" . (int)$order_id . "'");
+        }
+
         public function updatePaymentData($order_id, $param, $value)
         {
             $metaData = $this->getPaymentData($order_id);
